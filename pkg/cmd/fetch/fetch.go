@@ -2640,6 +2640,7 @@ func newCmdMicrosoftCVRF() *cobra.Command {
 	options := &struct {
 		base
 		supplementMonths int
+		documents        []string
 	}{
 		dir:              filepath.Join(util.CacheDir(), "fetch", "microsoft", "cvrf"),
 		retry:            3,
@@ -2654,7 +2655,7 @@ func newCmdMicrosoftCVRF() *cobra.Command {
 		`),
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := microsoftCVRF.Fetch(microsoftCVRF.WithDir(options.dir), microsoftCVRF.WithRetry(options.retry), microsoftCVRF.WithSupplementMonths(options.supplementMonths)); err != nil {
+			if err := microsoftCVRF.Fetch(microsoftCVRF.WithDir(options.dir), microsoftCVRF.WithRetry(options.retry), microsoftCVRF.WithSupplementMonths(options.supplementMonths), microsoftCVRF.WithDocuments(options.documents...)); err != nil {
 				return errors.Wrap(err, "failed to fetch microsoft cvrf")
 			}
 			return nil
@@ -2664,6 +2665,7 @@ func newCmdMicrosoftCVRF() *cobra.Command {
 	cmd.Flags().StringVarP(&options.dir, "dir", "d", options.dir, "output fetch results to specified directory")
 	cmd.Flags().IntVarP(&options.retry, "retry", "", options.retry, "number of retry http request")
 	cmd.Flags().IntVarP(&options.supplementMonths, "supplement-months", "", options.supplementMonths, "recover this many recent months by fetching their CVRF document URL directly when they are missing from the index (0 to disable)")
+	cmd.Flags().StringSliceVarP(&options.documents, "documents", "", options.documents, "fetch only the documents of these IDs (e.g. 2026-Dec,2026-Nov), for a run whose directories replace those of an earlier one; one the index does not list is asked for by its own URL, and --supplement-months is ignored")
 
 	return cmd
 }

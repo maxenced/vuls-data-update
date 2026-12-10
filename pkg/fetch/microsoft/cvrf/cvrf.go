@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -41,6 +42,10 @@ const (
 // published, or genuinely gone); an index-listed month is not.
 var errNotFound = errors.New("cvrf document not found")
 
+// documentIDPattern is what a document ID given to WithDocuments looks like.
+// MSRC names its documents "2026-Dec", but also "2017-May-B" or "Dec-2026".
+var documentIDPattern = regexp.MustCompile(`^[0-9A-Za-z]+(-[0-9A-Za-z]+)+$`)
+
 // timeNow is the clock used to decide which recent months to supplement. It is
 // a package variable so tests can pin it deterministically (see export_test.go).
 var timeNow = time.Now
@@ -50,6 +55,7 @@ type options struct {
 	dir              string
 	retry            int
 	supplementMonths int
+	documents        []string
 
 	// httpClient is only ever set by WithHTTPClient, which lives in
 	// export_test.go and is therefore absent from the production build.
@@ -93,6 +99,24 @@ func WithSupplementMonths(months int) Option {
 	return supplementMonthsOption(months)
 }
 
+type documentsOption []string
+
+func (d documentsOption) apply(opts *options) {
+	opts.documents = []string(d)
+}
+
+// WithDocuments restricts the fetch to the documents of these IDs, named as the
+// index names them ("2026-Dec"). It is for a caller that keeps the result of
+// an earlier fetch and replaces in it the directories of the documents it asks
+// for again, since the directory given to WithDir is emptied first. A requested
+// document that the index does not list is asked for by its own URL, and is
+// skipped when that URL answers 404, as a month not published yet does; the
+// fetch still fails when none of them could be written. WithSupplementMonths is
+// ignored: the documents asked for are the only ones fetched.
+func WithDocuments(ids ...string) Option {
+	return documentsOption(ids)
+}
+
 func Fetch(opts ...Option) error {
 	options := &options{
 		baseURL:          baseURL,
@@ -103,6 +127,12 @@ func Fetch(opts ...Option) error {
 
 	for _, o := range opts {
 		o.apply(options)
+	}
+
+	for _, id := range options.documents {
+		if !documentIDPattern.MatchString(id) {
+			return errors.Errorf("unexpected document id. expected: %q, actual: %q", documentIDPattern, id)
+		}
 	}
 
 	if err := util.RemoveAll(options.dir); err != nil {
@@ -134,6 +164,10 @@ func Fetch(opts ...Option) error {
 	seen := make(map[string]struct{}, len(us.Value))
 	for _, u := range us.Value {
 		seen[u.ID] = struct{}{}
+
+		if len(options.documents) > 0 && !slices.Contains(options.documents, u.ID) {
+			continue
+		}
 
 		// Build the document URL from baseURL + ID rather than trusting the
 		// index's advertised CvrfUrl, so index-listed months exercise the same
@@ -242,37 +276,30 @@ func writeCVRF(dir string, c *CVRF) error {
 	return nil
 }
 
-// supplement recovers the most recent options.supplementMonths months that are
-// absent from the index by fetching their per-month CVRF document URL directly.
+// supplement recovers the documents of supplementCandidates that are absent
+// from the index by fetching their per-month CVRF document URL directly.
 // MSRC occasionally drops a recently published month from the index while its
 // document URL still resolves; without this, the raw dataset (and everything
 // extracted from it) would lose that month until MSRC restores the index entry.
 // A month that is missing from both the index and the direct URL (404) is
 // skipped: it is either not yet published or genuinely retired.
 func supplement(options *options, seen map[string]struct{}) error {
-	if options.supplementMonths <= 0 {
-		return nil
-	}
-
-	// Anchor to the first of the month so AddDate never overflows a short month.
-	now := timeNow()
-	ref := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	for n := range options.supplementMonths {
-		ym := ref.AddDate(0, -n, 0).Format("2006-Jan")
+	for _, ym := range supplementCandidates(options) {
 		if _, ok := seen[ym]; ok {
 			continue
 		}
+		seen[ym] = struct{}{}
 
 		cvrfURL, err := cvrfDocumentURL(options.baseURL, ym)
 		if err != nil {
 			return errors.Wrapf(err, "get cvrf document url for %s", ym)
 		}
 
-		slog.Info("Supplement Windows CVRF missing from index", slog.String("month", ym))
+		slog.Info("Fetch Windows CVRF missing from index by its own url", slog.String("id", ym))
 		c, err := fetchCVRF(options, cvrfURL)
 		if err != nil {
 			if errors.Is(err, errNotFound) {
-				slog.Warn("Skip supplement month absent from both index and direct url", slog.String("month", ym))
+				slog.Warn("Skip Windows CVRF absent from both index and direct url", slog.String("id", ym))
 				continue
 			}
 			return errors.Wrapf(err, "fetch %s", cvrfURL)
@@ -284,6 +311,28 @@ func supplement(options *options, seen map[string]struct{}) error {
 	}
 
 	return nil
+}
+
+// supplementCandidates lists the documents to ask for by their own URL when the
+// index does not list them: the requested ones when the fetch is restricted to
+// some documents, the most recent options.supplementMonths months otherwise.
+func supplementCandidates(options *options) []string {
+	if len(options.documents) > 0 {
+		return options.documents
+	}
+
+	if options.supplementMonths <= 0 {
+		return nil
+	}
+
+	// Anchor to the first of the month so AddDate never overflows a short month.
+	now := timeNow()
+	ref := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	yms := make([]string, 0, options.supplementMonths)
+	for n := range options.supplementMonths {
+		yms = append(yms, ref.AddDate(0, -n, 0).Format("2006-Jan"))
+	}
+	return yms
 }
 
 // cvrfDocumentURL builds the per-month CVRF document URL (baseURL + "cvrf/<id>").
