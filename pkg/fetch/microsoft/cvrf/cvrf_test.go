@@ -18,6 +18,7 @@ func TestFetch(t *testing.T) {
 		// API layout (<baseURL>/updates and <baseURL>/cvrf/<YYYY-Mon>).
 		baseURL          string
 		supplementMonths int
+		documents        []string
 	}
 	tests := []struct {
 		name string
@@ -49,6 +50,46 @@ func TestFetch(t *testing.T) {
 			referenceTime: time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC),
 			golden:        "testdata/golden/supplement",
 		},
+		{
+			// The index lists 2016-Apr and 2024-Mar; only the one asked for is
+			// fetched.
+			name: "documents restricts the fetch to the ones asked for",
+			args: args{
+				baseURL:   "testdata/fixtures/happy",
+				documents: []string{"2024-Mar"},
+			},
+			golden: "testdata/golden/documents",
+		},
+		{
+			// The index lists only 2016-Apr. 2024-Mar is asked for by its own
+			// URL, and so is 2024-Apr, which answers 404 and is skipped.
+			name: "documents asks by its own url for one the index does not list",
+			args: args{
+				baseURL:   "testdata/fixtures/supplement",
+				documents: []string{"2024-Mar", "2024-Apr", "2024-Mar"},
+			},
+			golden: "testdata/golden/documents",
+		},
+		{
+			// Left unchecked, the second would be asked for by its own URL,
+			// answer 404 and be skipped, and the fetch would succeed.
+			// 2024-Apr is in neither the index nor at its own URL: nothing is
+			// written, and a fetch that wrote nothing has failed.
+			name: "documents fails when none of them exists",
+			args: args{
+				baseURL:   "testdata/fixtures/supplement",
+				documents: []string{"2024-Apr"},
+			},
+			hasError: true,
+		},
+		{
+			name: "documents rejects an id that is not one",
+			args: args{
+				baseURL:   "testdata/fixtures/happy",
+				documents: []string{"2016-Apr", "2016-Apr?api-version=2016"},
+			},
+			hasError: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -68,7 +109,7 @@ func TestFetch(t *testing.T) {
 				http.ServeFile(w, r, filepath.Join(tt.args.baseURL, rel))
 			}))
 			dir := t.TempDir()
-			err := cvrf.Fetch(cvrf.WithHTTPClient(ts.Client()), cvrf.WithDir(dir), cvrf.WithRetry(0), cvrf.WithSupplementMonths(tt.args.supplementMonths))
+			err := cvrf.Fetch(cvrf.WithHTTPClient(ts.Client()), cvrf.WithDir(dir), cvrf.WithRetry(0), cvrf.WithSupplementMonths(tt.args.supplementMonths), cvrf.WithDocuments(tt.args.documents...))
 			switch {
 			case err != nil && !tt.hasError:
 				t.Error("unexpected error:", err)
