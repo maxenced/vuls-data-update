@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -23,10 +24,14 @@ import (
 
 const advisoryURL = "https://security-tracker.debian.org/tracker/data/json"
 
+// cacheKeyPattern is what a key given to WithCacheKey looks like.
+var cacheKeyPattern = regexp.MustCompile(`^[0-9A-Za-z_-]{1,64}$`)
+
 type options struct {
 	advisoryURL string
 	dir         string
 	retry       int
+	cacheKey    string
 
 	// httpClient is only ever set by WithHTTPClient, which lives in
 	// export_test.go and is therefore absent from the production build.
@@ -57,6 +62,22 @@ func WithRetry(retry int) Option {
 	return retryOption(retry)
 }
 
+type cacheKeyOption string
+
+func (c cacheKeyOption) apply(opts *options) {
+	opts.cacheKey = string(c)
+}
+
+// WithCacheKey adds a nocache=<key> query parameter to the request. The CDN in
+// front of the tracker keeps one object per query string, for an hour: a key
+// it has not seen makes it ask the tracker for the JSON as it is now, and the
+// same key again is answered from that object. Each new key costs the tracker
+// a full rendering of the JSON, so a caller derives the key from the time,
+// rounded, and never from a counter or a random value.
+func WithCacheKey(key string) Option {
+	return cacheKeyOption(key)
+}
+
 func Fetch(opts ...Option) error {
 	options := &options{
 		advisoryURL: advisoryURL,
@@ -68,12 +89,20 @@ func Fetch(opts ...Option) error {
 		o.apply(options)
 	}
 
+	u := options.advisoryURL
+	if options.cacheKey != "" {
+		if !cacheKeyPattern.MatchString(options.cacheKey) {
+			return errors.Errorf("unexpected cache key. expected: %q, actual: %q", cacheKeyPattern, options.cacheKey)
+		}
+		u = fmt.Sprintf("%s?nocache=%s", u, options.cacheKey)
+	}
+
 	if err := util.RemoveAll(options.dir); err != nil {
 		return errors.Wrapf(err, "remove %s", options.dir)
 	}
 
 	slog.Info("Fetch Debian Security Tracker API")
-	resp, err := utilhttp.NewClient(utilhttp.WithClientRetryMax(options.retry), utilhttp.WithClientHTTPClient(options.httpClient)).Get(options.advisoryURL)
+	resp, err := utilhttp.NewClient(utilhttp.WithClientRetryMax(options.retry), utilhttp.WithClientHTTPClient(options.httpClient)).Get(u)
 	if err != nil {
 		return errors.Wrap(err, "fetch advisory")
 	}

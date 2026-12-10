@@ -1293,7 +1293,10 @@ func newCmdDebianOVAL() *cobra.Command {
 }
 
 func newCmdDebianSecurityTrackerAPI() *cobra.Command {
-	options := &base{
+	options := &struct {
+		base
+		cacheKey string
+	}{
 		dir:   filepath.Join(util.CacheDir(), "fetch", "debian", "tracker", "api"),
 		retry: 3,
 	}
@@ -1306,7 +1309,7 @@ func newCmdDebianSecurityTrackerAPI() *cobra.Command {
 		`),
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := debianSecurityTrackerAPI.Fetch(debianSecurityTrackerAPI.WithDir(options.dir), debianSecurityTrackerAPI.WithRetry(options.retry)); err != nil {
+			if err := debianSecurityTrackerAPI.Fetch(debianSecurityTrackerAPI.WithDir(options.dir), debianSecurityTrackerAPI.WithRetry(options.retry), debianSecurityTrackerAPI.WithCacheKey(options.cacheKey)); err != nil {
 				return errors.Wrap(err, "failed to fetch debian security tracker api")
 			}
 			return nil
@@ -1315,6 +1318,7 @@ func newCmdDebianSecurityTrackerAPI() *cobra.Command {
 
 	cmd.Flags().StringVarP(&options.dir, "dir", "d", options.dir, "output fetch results to specified directory")
 	cmd.Flags().IntVarP(&options.retry, "retry", "", options.retry, "number of retry http request")
+	cmd.Flags().StringVarP(&options.cacheKey, "cache-key", "", options.cacheKey, "ask the CDN for the JSON under this key (a nocache=<key> query parameter) rather than for the one it shares for an hour; each new key costs the tracker a full rendering, so derive it from the rounded time")
 
 	return cmd
 }

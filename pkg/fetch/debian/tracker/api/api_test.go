@@ -14,11 +14,23 @@ func TestFetch(t *testing.T) {
 	tests := []struct {
 		name     string
 		testdata string
+		cacheKey string
 		hasError bool
 	}{
 		{
 			name:     "happy path",
 			testdata: "testdata/fixtures/advisory.json",
+		},
+		{
+			name:     "cache key",
+			testdata: "testdata/fixtures/advisory.json",
+			cacheKey: "t2969480",
+		},
+		{
+			name:     "cache key that would add a parameter",
+			testdata: "testdata/fixtures/advisory.json",
+			cacheKey: "a&b=c",
+			hasError: true,
 		},
 		{
 			name:     "invalid json",
@@ -39,10 +51,20 @@ func TestFetch(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
+				// The key, and nothing else, is the query string: it is what
+				// the CDN tells its objects apart by.
+				want := ""
+				if tt.cacheKey != "" {
+					want = "nocache=" + tt.cacheKey
+				}
+				if r.URL.RawQuery != want {
+					http.Error(w, "Bad Request", http.StatusBadRequest)
+					return
+				}
 				http.ServeFile(w, r, tt.testdata)
 			}))
 			dir := t.TempDir()
-			err := api.Fetch(api.WithHTTPClient(ts.Client()), api.WithDir(dir), api.WithRetry(0))
+			err := api.Fetch(api.WithHTTPClient(ts.Client()), api.WithDir(dir), api.WithRetry(0), api.WithCacheKey(tt.cacheKey))
 			switch {
 			case err != nil && !tt.hasError:
 				t.Error("unexpected error:", err)
