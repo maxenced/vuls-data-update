@@ -1792,6 +1792,7 @@ func newCmdFedoraAPI() *cobra.Command {
 		concurrency int
 		wait        time.Duration
 		allowEmpty  bool
+		since       time.Time
 	}{
 		dir:         filepath.Join(util.CacheDir(), "fetch", "fedora", "api"),
 		retry:       3,
@@ -1807,7 +1808,7 @@ func newCmdFedoraAPI() *cobra.Command {
 		`),
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			if err := fedoraAPI.Fetch(args, fedoraAPI.WithDir(options.dir), fedoraAPI.WithRetry(options.retry), fedoraAPI.WithConcurrency(options.concurrency), fedoraAPI.WithWait(options.wait), fedoraAPI.WithAllowEmpty(options.allowEmpty)); err != nil {
+			if err := fedoraAPI.Fetch(args, fedoraAPI.WithDir(options.dir), fedoraAPI.WithRetry(options.retry), fedoraAPI.WithConcurrency(options.concurrency), fedoraAPI.WithWait(options.wait), fedoraAPI.WithAllowEmpty(options.allowEmpty), fedoraAPI.WithSince(options.since)); err != nil {
 				return errors.Wrap(err, "failed to fetch fedora api")
 			}
 			return nil
@@ -1819,6 +1820,7 @@ func newCmdFedoraAPI() *cobra.Command {
 	cmd.Flags().IntVarP(&options.concurrency, "concurrency", "", options.concurrency, "number of concurrent processes")
 	cmd.Flags().DurationVarP(&options.wait, "wait", "", options.wait, "wait duration")
 	cmd.Flags().BoolVarP(&options.allowEmpty, "allow-empty", "", options.allowEmpty, "succeed even when nothing is written, for a run over one release of several whose results are merged")
+	cmd.Flags().TimeVarP(&options.since, "since", "", options.since, []string{time.RFC3339}, "fetch only the updates submitted, modified or pushed since this time (e.g. 2026-12-10T10:00:00Z), for a run laid over the result of an earlier one")
 
 	return cmd
 }

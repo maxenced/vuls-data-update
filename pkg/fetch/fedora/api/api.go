@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -38,6 +40,7 @@ type options struct {
 	concurrency int
 	wait        time.Duration
 	allowEmpty  bool
+	since       time.Time
 
 	// rowsPerPage is only ever set by WithRowsPerPage, which lives in export_test.go
 	// and is therefore absent from the production build.
@@ -111,6 +114,24 @@ func (a allowEmptyOption) apply(opts *options) {
 // fetched nothing has otherwise failed.
 func WithAllowEmpty(allow bool) Option {
 	return allowEmptyOption(allow)
+}
+
+type sinceOption time.Time
+
+func (s sinceOption) apply(opts *options) {
+	opts.since = time.Time(s)
+}
+
+// WithSince restricts the fetch to the updates Bodhi dates from then on: the
+// ones submitted, modified or pushed since. It is for a caller that keeps the
+// result of an earlier fetch and lays this one over it, since the directory
+// given to WithDir is emptied first; such a run goes with WithAllowEmpty, as
+// nothing may have changed. An update whose only change is one Bodhi does not
+// date -- its status turning to obsolete, or a bug of it edited in Bugzilla --
+// is not fetched again: a fetch without WithSince is still what catches up
+// with those.
+func WithSince(since time.Time) Option {
+	return sinceOption(since)
 }
 
 func Fetch(releases []string, opts ...Option) error {
@@ -289,18 +310,43 @@ func (opts options) releases(client *utilhttp.Client, releases []string) ([]stri
 	return util.Unique(rs), nil
 }
 
+// advisories lists the security updates of a release: all of them, or with
+// WithSince the ones any of Bodhi's three date filters returns, each once.
 func (opts options) advisories(client *utilhttp.Client, release string) ([]Advisory, error) {
+	if opts.since.IsZero() {
+		return opts.listAdvisories(client, release, "")
+	}
+
+	// Bodhi keeps its dates in UTC and reads a bare date and time as such.
+	since := url.QueryEscape(opts.since.UTC().Format("2006-01-02T15:04:05"))
+	m := make(map[string]Advisory)
+	for _, key := range []string{"submitted_since", "modified_since", "pushed_since"} {
+		advs, err := opts.listAdvisories(client, release, fmt.Sprintf("&%s=%s", key, since))
+		if err != nil {
+			return nil, errors.Wrapf(err, "list %s updates by %s", release, key)
+		}
+		for _, a := range advs {
+			m[a.Alias] = a
+		}
+	}
+
+	return slices.Collect(maps.Values(m)), nil
+}
+
+// listAdvisories pages through the security updates of a release. filter is
+// appended to the query string as it is, and is empty or starts with "&".
+func (opts options) listAdvisories(client *utilhttp.Client, release, filter string) ([]Advisory, error) {
 	header := make(http.Header)
 	header.Set("Accept", "application/json")
 
-	req, err := utilhttp.NewRequest(http.MethodGet, fmt.Sprintf(opts.dataURL.Advisory, release, 1, 1), utilhttp.WithRequestHeader(header))
+	req, err := utilhttp.NewRequest(http.MethodGet, fmt.Sprintf(opts.dataURL.Advisory, release, 1, 1)+filter, utilhttp.WithRequestHeader(header))
 	if err != nil {
 		return nil, errors.Wrap(err, "from request")
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.Wrapf(err, "fetch %s", fmt.Sprintf(opts.dataURL.Advisory, release, 1, 1))
+		return nil, errors.Wrapf(err, "fetch %s", fmt.Sprintf(opts.dataURL.Advisory, release, 1, 1)+filter)
 	}
 	defer resp.Body.Close()
 
@@ -321,7 +367,7 @@ func (opts options) advisories(client *utilhttp.Client, release string) ([]Advis
 
 	reqs := make([]*retryablehttp.Request, 0, pages)
 	for i := 1; i <= pages; i++ {
-		req, err := utilhttp.NewRequest(http.MethodGet, fmt.Sprintf(opts.dataURL.Advisory, release, i, opts.rowsPerPage), utilhttp.WithRequestHeader(header))
+		req, err := utilhttp.NewRequest(http.MethodGet, fmt.Sprintf(opts.dataURL.Advisory, release, i, opts.rowsPerPage)+filter, utilhttp.WithRequestHeader(header))
 		if err != nil {
 			return nil, errors.Wrap(err, "from request")
 		}
