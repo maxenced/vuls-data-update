@@ -7,10 +7,12 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,8 @@ func TestFetch(t *testing.T) {
 		name       string
 		releases   []string
 		allowEmpty bool
+		// since is the time given to WithSince; zero leaves the fetch whole.
+		since time.Time
 		// cut lists path prefixes whose first response is cut off partway
 		// through its body.
 		cut   []string
@@ -63,10 +67,51 @@ func TestFetch(t *testing.T) {
 			releases:   []string{"F38C"},
 			allowEmpty: true,
 		},
+		{
+			// Of the three updates of F38, one was submitted and modified
+			// after 02:18:32, one was only pushed after it and comes from
+			// that filter alone, and the third was pushed a second before.
+			name:     "since",
+			releases: []string{"F38"},
+			since:    time.Date(2023, 11, 24, 2, 18, 32, 0, time.UTC),
+		},
+		{
+			// A time before every update gives what a whole fetch gives: an
+			// update returned by more than one filter is written once.
+			name:     "since-before-all",
+			releases: []string{"__current__", "__pending__", "__archived__"},
+			since:    time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC),
+			golden:   "happy",
+		},
+		{
+			// Bodhi reads the time as UTC, whatever zone it was given in.
+			name:     "since-other-zone",
+			releases: []string{"F38"},
+			since:    time.Date(2023, 11, 24, 11, 18, 32, 0, time.FixedZone("JST", 9*60*60)),
+			golden:   "since",
+		},
+		{
+			// Nothing changed since: a failure, as any run that wrote
+			// nothing...
+			name:     "since-after-all",
+			releases: []string{"F38"},
+			since:    time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+			hasError: true,
+		},
+		{
+			// ...unless the caller lays the result over an earlier one.
+			name:       "since-after-all-allow-empty",
+			releases:   []string{"F38"},
+			since:      time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+			allowEmpty: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var mu sync.Mutex
+			// filters counts the requests for updates by the date filter
+			// they carry, "" for none.
+			filters := make(map[string]int)
 			cut := make(map[string]*cutWriter, len(tt.cut))
 			for _, p := range tt.cut {
 				cut[p] = nil
@@ -167,6 +212,32 @@ func TestFetch(t *testing.T) {
 						http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 						return
 					}
+
+					// Each date filter keeps the updates that have that date,
+					// at or after the time asked for.
+					var filter string
+					for param, field := range map[string]string{"submitted_since": "date_submitted", "modified_since": "date_modified", "pushed_since": "date_pushed"} {
+						v := r.URL.Query().Get(param)
+						if v == "" {
+							continue
+						}
+						filter += param
+						since, err := time.Parse("2006-01-02T15:04:05", v)
+						if err != nil {
+							http.Error(w, "Bad Request", http.StatusBadRequest)
+							return
+						}
+						us = slices.DeleteFunc(us, func(u any) bool {
+							m, _ := u.(map[string]any)
+							s, _ := m[field].(string)
+							d, err := time.Parse("2006-01-02 15:04:05", s)
+							return err != nil || d.Before(since)
+						})
+					}
+
+					mu.Lock()
+					filters[filter]++
+					mu.Unlock()
 
 					page, err := strconv.Atoi(r.URL.Query().Get("page"))
 					if err != nil || page < 1 {
@@ -319,12 +390,23 @@ func TestFetch(t *testing.T) {
 			}))
 			dir := t.TempDir()
 			err := api.Fetch(tt.releases,
-				api.WithHTTPClient(ts.Client()), api.WithDir(dir), api.WithRetry(tt.retry), api.WithConcurrency(1), api.WithWait(0), api.WithRowsPerPage(2), api.WithAllowEmpty(tt.allowEmpty))
+				api.WithHTTPClient(ts.Client()), api.WithDir(dir), api.WithRetry(tt.retry), api.WithConcurrency(1), api.WithWait(0), api.WithRowsPerPage(2), api.WithAllowEmpty(tt.allowEmpty), api.WithSince(tt.since))
 			mu.Lock()
 			for p, cw := range cut {
 				if cw == nil || !cw.cut {
 					t.Errorf("no response under %s was cut off", p)
 				}
+			}
+			// A whole fetch carries no date filter. One since a time carries
+			// one filter on every request, the pages after the first too,
+			// and asks by each of the three: an update only submitted since,
+			// not modified nor pushed yet, comes from that filter alone.
+			wantFilters := []string{""}
+			if !tt.since.IsZero() {
+				wantFilters = []string{"modified_since", "pushed_since", "submitted_since"}
+			}
+			if got := slices.Sorted(maps.Keys(filters)); !slices.Equal(got, wantFilters) {
+				t.Errorf("date filters of the requests for updates. expected: %q, actual: %q", wantFilters, got)
 			}
 			mu.Unlock()
 			switch {
