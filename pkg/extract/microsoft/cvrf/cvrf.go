@@ -79,7 +79,9 @@ import (
 )
 
 type options struct {
-	dir string
+	dir         string
+	skippedFile string
+	maxSkipped  int
 }
 
 type Option interface {
@@ -96,6 +98,64 @@ func WithDir(dir string) Option {
 	return dirOption(dir)
 }
 
+type skippedFileOption string
+
+func (s skippedFileOption) apply(opts *options) {
+	opts.skippedFile = string(s)
+}
+
+// WithSkippedFile makes the extraction tolerant and has it write a Report to
+// path, which must lie outside the extracted directory. A raw file the
+// extractor cannot convert is left out instead of failing the extraction; an
+// entry whose FixedBuild is missing is written without the detection of that
+// product; an override that no longer takes effect is reported. WithMaxSkipped
+// bounds the first two together.
+//
+// The caller decides what to do with the IDs the report lists. No entry is
+// written for a skipped file, so the result of an earlier extraction has to be
+// kept for it, and for an entry that lost a detection it had. The KB records a
+// skipped file feeds are still written when they can be collected
+// (SkippedFile.KBsKept); otherwise the KB files other entries share with it
+// miss what it gave them.
+func WithSkippedFile(path string) Option {
+	return skippedFileOption(path)
+}
+
+type maxSkippedOption int
+
+func (m maxSkippedOption) apply(opts *options) {
+	opts.maxSkipped = int(m)
+}
+
+// WithMaxSkipped bounds what a tolerant extraction may leave out or degrade,
+// raw files skipped and "ID (product)" pairs without a FixedBuild together: one
+// more fails it, so that a change of the data format as a whole, or a document
+// published without its FixedBuilds, still stops the extraction instead of
+// emptying its result.
+func WithMaxSkipped(n int) Option {
+	return maxSkippedOption(n)
+}
+
+// Report lists what a tolerant extraction left out or degraded.
+type Report struct {
+	// Skipped are the raw files left out because they could not be converted.
+	Skipped []SkippedFile `json:"skipped"`
+	// MissingFixedBuilds are the "ID (product)" pairs written without the
+	// detection of that product, for want of a usable FixedBuild.
+	MissingFixedBuilds []string `json:"missing_fixed_builds"`
+	// UnusedOverrides are the cvrfOverrides that took effect nowhere.
+	UnusedOverrides []string `json:"unused_overrides"`
+}
+
+// SkippedFile is a raw file a tolerant extraction left out.
+type SkippedFile struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
+	// KBsKept tells whether the KB records the file feeds were still written.
+	KBsKept bool   `json:"kbs_kept"`
+	Error   string `json:"error"`
+}
+
 type extractor struct {
 	inputDir  string
 	r         *utiljson.JSONReader
@@ -104,11 +164,31 @@ type extractor struct {
 
 func Extract(args string, opts ...Option) error {
 	options := &options{
-		dir: filepath.Join(util.CacheDir(), "extract", "microsoft", "cvrf"),
+		dir:        filepath.Join(util.CacheDir(), "extract", "microsoft", "cvrf"),
+		maxSkipped: 20,
 	}
 
 	for _, o := range opts {
 		o.apply(options)
+	}
+
+	tolerant := options.skippedFile != ""
+	if tolerant {
+		// the report is removed first and the output directory emptied: it
+		// must be neither a file of the raw tree nor a file of the output
+		for _, dir := range []string{args, options.dir} {
+			inside, err := isInside(dir, options.skippedFile)
+			if err != nil {
+				return errors.Wrapf(err, "locate %s", options.skippedFile)
+			}
+			if inside {
+				return errors.Errorf("unexpected skipped file. expected: outside %s, actual: %s", dir, options.skippedFile)
+			}
+		}
+		// a failed extraction must not leave the report of the one before
+		if err := os.Remove(options.skippedFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return errors.Wrapf(err, "remove %s", options.skippedFile)
+		}
 	}
 
 	if err := util.RemoveAll(options.dir); err != nil {
@@ -116,6 +196,29 @@ func Extract(args string, opts ...Option) error {
 	}
 
 	slog.Info("Extract Microsoft CVRF")
+	report := Report{Skipped: []SkippedFile{}, MissingFixedBuilds: []string{}, UnusedOverrides: []string{}}
+	root := filepath.Clean(args)
+	// skip leaves a raw file out of a tolerant extraction; nothing has been
+	// written for it yet.
+	skip := func(path string, cause error, kbsKept bool) error {
+		if len(report.Skipped) >= options.maxSkipped {
+			return errors.Wrapf(cause, "more than %d raw files cannot be converted, the last one being %s", options.maxSkipped, path)
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			rel = path
+		}
+		// the message alone: the error carries a stack and the path of the raw tree
+		msg := strings.ReplaceAll(cause.Error(), root+string(filepath.Separator), "")
+		slog.Warn("skip a raw file that cannot be converted", "path", rel, "kbs_kept", kbsKept, "err", msg)
+		report.Skipped = append(report.Skipped, SkippedFile{
+			ID:      strings.TrimSuffix(filepath.Base(path), ".json"),
+			Path:    filepath.ToSlash(rel),
+			KBsKept: kbsKept,
+			Error:   msg,
+		})
+		return nil
+	}
 	var missingFixedBuilds []string
 	usage := newOverrideUsage()
 	if err := filepath.WalkDir(args, func(path string, d fs.DirEntry, err error) error {
@@ -142,6 +245,12 @@ func Extract(args string, opts ...Option) error {
 
 		var c cvrf.CVRF
 		if err := e.r.Read(path, e.inputDir, &c); err != nil {
+			// a file that cannot be opened is a problem of the machine, not of
+			// the data: only a file that cannot be decoded is left out
+			var pathErr *fs.PathError
+			if tolerant && !errors.As(err, &pathErr) {
+				return skip(path, errors.Wrap(err, "read"), false)
+			}
 			return errors.Wrapf(err, "read %s", path)
 		}
 
@@ -149,100 +258,74 @@ func Extract(args string, opts ...Option) error {
 			return nil
 		}
 
+		// Everything that can refuse the file comes before the first write, so
+		// that a skipped file leaves nothing of its entry behind.
 		datas, kbs, missing, err := e.extract(c)
 		if err != nil {
-			return errors.Wrapf(err, "extract %s", path)
+			err = errors.Wrapf(err, "extract %s", path)
+		}
+		var paths []string
+		if err == nil {
+			paths, err = dataPaths(options.dir, datas)
+		}
+		if err == nil {
+			err = validateKBs(kbs)
+		}
+		if err != nil {
+			if !tolerant {
+				return err
+			}
+			// The KB records a file feeds do not depend on its entry, and the
+			// entries of other files rely on them: keep them when they can
+			// still be collected.
+			keptKBs, kerr := e.extractKBs(c)
+			if kerr == nil {
+				kerr = validateKBs(keptKBs)
+			}
+			if kerr != nil {
+				keptKBs = nil
+			}
+			if err := skip(path, err, kerr == nil); err != nil {
+				return err
+			}
+			return writeKBs(options.dir, keptKBs)
 		}
 		missingFixedBuilds = append(missingFixedBuilds, missing...)
 
-		for _, data := range datas {
-			var dir string
-			switch {
-			case strings.HasPrefix(string(data.ID), "CVE-"):
-				splitted, err := util.Split(string(data.ID), "-", "-")
-				if err != nil {
-					return errors.Wrapf(err, "unexpected ID format. expected: %q, actual: %q", "CVE-yyyy-\\d{4,}", data.ID)
-				}
-				if _, err := time.Parse("2006", splitted[1]); err != nil {
-					return errors.Wrapf(err, "unexpected ID format. expected: %q, actual: %q", "CVE-yyyy-\\d{4,}", data.ID)
-				}
-				dir = filepath.Join("CVE", splitted[1])
-			case strings.HasPrefix(string(data.ID), "ADV"):
-				if len(data.ID) < 5 {
-					return errors.Errorf("unexpected ID format. expected: %q, actual: %q", "ADVyy\\d{4,}", data.ID)
-				}
-				yy := string(data.ID)[3:5]
-				t, err := time.Parse("06", yy)
-				if err != nil {
-					return errors.Wrapf(err, "unexpected ID format. expected: %q, actual: %q", "ADVyy\\d{4,}", data.ID)
-				}
-				dir = filepath.Join("ADV", fmt.Sprintf("%d", t.Year()))
-			default:
-				return errors.Errorf("unexpected ID format. expected: %q, actual: %q", []string{"CVE-yyyy-\\d{4,}", "ADVyy\\d{4,}"}, data.ID)
-			}
-
-			p, err := utilfilepath.Join(options.dir, "data", dir, fmt.Sprintf("%s.json", data.ID))
-			if err != nil {
-				return errors.Wrap(err, "join")
-			}
-
-			if err := util.Write(p, data, true); err != nil {
-				return errors.Wrapf(err, "write %s", p)
+		for i, data := range datas {
+			if err := util.Write(paths[i], data, true); err != nil {
+				return errors.Wrapf(err, "write %s", paths[i])
 			}
 		}
 
-		for _, kb := range kbs {
-			if kb.KBID == "" {
-				continue
-			}
-
-			if len(kb.KBID) <= 3 {
-				return errors.Errorf("unexpected KBID format. expected: len > 3, actual: %q", kb.KBID)
-			}
-
-			filename, err := utilfilepath.Join(options.dir, "microsoftkb", fmt.Sprintf("%sxxx", kb.KBID[:len(kb.KBID)-3]), fmt.Sprintf("%s.json", kb.KBID))
-			if err != nil {
-				return errors.Wrap(err, "join")
-			}
-
-			if _, err := os.Stat(filename); err == nil {
-				if err := func() error {
-					f, err := os.Open(filename)
-					if err != nil {
-						return errors.Wrapf(err, "open %s", filename)
-					}
-					defer f.Close()
-
-					var base microsoftkbTypes.KB
-					if err := json.UnmarshalRead(f, &base); err != nil {
-						return errors.Wrapf(err, "unmarshal %s", filename)
-					}
-
-					kb.Merge(base)
-
-					return nil
-				}(); err != nil {
-					return errors.Wrapf(err, "merge %s", filename)
-				}
-			}
-
-			if err := util.Write(filename, kb, true); err != nil {
-				return errors.Wrapf(err, "write %s", filename)
-			}
-		}
-
-		return nil
+		return writeKBs(options.dir, kbs)
 	}); err != nil {
 		return errors.Wrapf(err, "walk %s", args)
 	}
 
-	if len(missingFixedBuilds) > 0 {
-		slices.Sort(missingFixedBuilds)
-		return errors.Errorf("no usable FixedBuild for %q, please add an overrideFixedBuild to cvrfOverrides (or an overrideNoFixedBuild to intentionally skip a Vendor Fix, or to register a product listed without one as unfixed)", slices.Compact(missingFixedBuilds))
-	}
-
-	if unused := usage.unused(); len(unused) > 0 {
-		return errUnusedOverrides(unused)
+	slices.Sort(missingFixedBuilds)
+	missingFixedBuilds = slices.Compact(missingFixedBuilds)
+	unused := usage.unused()
+	slices.Sort(unused)
+	if tolerant {
+		if n := len(report.Skipped) + len(missingFixedBuilds); n > options.maxSkipped {
+			return errors.Errorf("%d entries are left out or written without the detection of a product, more than the %d allowed: %d raw files that cannot be converted, and no usable FixedBuild for %q", n, options.maxSkipped, len(report.Skipped), missingFixedBuilds)
+		}
+		if len(missingFixedBuilds) > 0 {
+			slog.Warn("no usable FixedBuild, the entries are written without the detection of these products", "entries", missingFixedBuilds)
+			report.MissingFixedBuilds = missingFixedBuilds
+		}
+		if len(unused) > 0 {
+			slog.Warn("cvrfOverrides that take effect nowhere, a skipped file may be the reason", "overrides", unused)
+			report.UnusedOverrides = unused
+		}
+	} else {
+		if len(missingFixedBuilds) > 0 {
+			return errors.Errorf("no usable FixedBuild for %q, please add an overrideFixedBuild to cvrfOverrides (or an overrideNoFixedBuild to intentionally skip a Vendor Fix, or to register a product listed without one as unfixed)", missingFixedBuilds)
+		}
+		if len(unused) > 0 {
+			return errUnusedOverrides(unused)
+		}
 	}
 
 	if err := util.Write(filepath.Join(options.dir, "datasource.json"), datasourceTypes.DataSource{
@@ -267,7 +350,137 @@ func Extract(args string, opts ...Option) error {
 		return errors.Wrapf(err, "write %s", filepath.Join(options.dir, "datasource.json"))
 	}
 
+	if tolerant {
+		if err := util.Write(options.skippedFile, report, false); err != nil {
+			return errors.Wrapf(err, "write %s", options.skippedFile)
+		}
+	}
+
 	return nil
+}
+
+// isInside tells whether path is dir or lies under it.
+func isInside(dir, path string) (bool, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false, errors.Wrapf(err, "abs %s", dir)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false, errors.Wrapf(err, "abs %s", path)
+	}
+	rel, err := filepath.Rel(absDir, absPath)
+	if err != nil {
+		return false, errors.Wrapf(err, "rel %s %s", absDir, absPath)
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)), nil
+}
+
+// dataPaths gives, for each entry, the file it is written to under root.
+func dataPaths(root string, datas []dataTypes.Data) ([]string, error) {
+	paths := make([]string, 0, len(datas))
+	for _, data := range datas {
+		var dir string
+		switch {
+		case strings.HasPrefix(string(data.ID), "CVE-"):
+			splitted, err := util.Split(string(data.ID), "-", "-")
+			if err != nil {
+				return nil, errors.Wrapf(err, "unexpected ID format. expected: %q, actual: %q", "CVE-yyyy-\\d{4,}", data.ID)
+			}
+			if _, err := time.Parse("2006", splitted[1]); err != nil {
+				return nil, errors.Wrapf(err, "unexpected ID format. expected: %q, actual: %q", "CVE-yyyy-\\d{4,}", data.ID)
+			}
+			dir = filepath.Join("CVE", splitted[1])
+		case strings.HasPrefix(string(data.ID), "ADV"):
+			if len(data.ID) < 5 {
+				return nil, errors.Errorf("unexpected ID format. expected: %q, actual: %q", "ADVyy\\d{4,}", data.ID)
+			}
+			yy := string(data.ID)[3:5]
+			t, err := time.Parse("06", yy)
+			if err != nil {
+				return nil, errors.Wrapf(err, "unexpected ID format. expected: %q, actual: %q", "ADVyy\\d{4,}", data.ID)
+			}
+			dir = filepath.Join("ADV", fmt.Sprintf("%d", t.Year()))
+		default:
+			return nil, errors.Errorf("unexpected ID format. expected: %q, actual: %q", []string{"CVE-yyyy-\\d{4,}", "ADVyy\\d{4,}"}, data.ID)
+		}
+
+		p, err := utilfilepath.Join(root, "data", dir, fmt.Sprintf("%s.json", data.ID))
+		if err != nil {
+			return nil, errors.Wrap(err, "join")
+		}
+		paths = append(paths, p)
+	}
+	return paths, nil
+}
+
+// validateKBs refuses a KB record whose ID gives no file to write it to.
+func validateKBs(kbs []microsoftkbTypes.KB) error {
+	for _, kb := range kbs {
+		if kb.KBID != "" && len(kb.KBID) <= 3 {
+			return errors.Errorf("unexpected KBID format. expected: len > 3, actual: %q", kb.KBID)
+		}
+	}
+	return nil
+}
+
+// writeKBs writes the KB records under root, merged with what other raw files
+// already gave for the same KB. The records have passed validateKBs.
+func writeKBs(root string, kbs []microsoftkbTypes.KB) error {
+	for _, kb := range kbs {
+		if kb.KBID == "" {
+			continue
+		}
+
+		filename, err := utilfilepath.Join(root, "microsoftkb", fmt.Sprintf("%sxxx", kb.KBID[:len(kb.KBID)-3]), fmt.Sprintf("%s.json", kb.KBID))
+		if err != nil {
+			return errors.Wrap(err, "join")
+		}
+
+		if _, err := os.Stat(filename); err == nil {
+			if err := func() error {
+				f, err := os.Open(filename)
+				if err != nil {
+					return errors.Wrapf(err, "open %s", filename)
+				}
+				defer f.Close()
+
+				var base microsoftkbTypes.KB
+				if err := json.UnmarshalRead(f, &base); err != nil {
+					return errors.Wrapf(err, "unmarshal %s", filename)
+				}
+
+				kb.Merge(base)
+
+				return nil
+			}(); err != nil {
+				return errors.Wrapf(err, "merge %s", filename)
+			}
+		}
+
+		if err := util.Write(filename, kb, true); err != nil {
+			return errors.Wrapf(err, "write %s", filename)
+		}
+	}
+	return nil
+}
+
+// extractKBs collects the KB records of c alone, for a file whose entries
+// cannot be built.
+func (e extractor) extractKBs(c cvrf.CVRF) ([]microsoftkbTypes.KB, error) {
+	docProducts := collectProducts(c.ProductTree)
+	kbm := make(map[string]microsoftkbTypes.KB)
+	for _, v := range c.Vulnerability {
+		if e.overrides.excluded(v.CVE) {
+			continue
+		}
+		if err := e.collectKBs(applyOverrides(v, docProducts, e.overrides), kbm); err != nil {
+			return nil, errors.Wrapf(err, "collect KBs for %s", v.CVE)
+		}
+	}
+	kbs := slices.Collect(maps.Values(kbm))
+	microsoftutil.DeriveSupersedes(kbs)
+	return kbs, nil
 }
 
 func (e extractor) extract(c cvrf.CVRF) ([]dataTypes.Data, []microsoftkbTypes.KB, []string, error) {

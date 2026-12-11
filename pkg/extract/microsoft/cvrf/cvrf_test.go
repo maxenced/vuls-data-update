@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -2963,6 +2964,308 @@ func TestExtract(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtractTolerant(t *testing.T) {
+	const edge = " (Microsoft Edge (Chromium-based))"
+	tests := []struct {
+		name        string
+		args        string
+		maxSkipped  int
+		golden      string
+		wantSkipped []string
+		wantMissing []string
+		wantUnused  bool
+		hasError    bool
+	}{
+		{
+			name:       "happy: the result of a strict extraction and an empty report",
+			args:       "./testdata/fixtures",
+			maxSkipped: 20,
+			golden:     "./testdata/golden",
+		},
+		{
+			name:        "microsoft edge (chromium-based) vendor fix without FixedBuild",
+			args:        "./testdata/fixtures-edge-missing-fixedbuild",
+			maxSkipped:  20,
+			wantMissing: []string{"CVE-2026-999999" + edge},
+		},
+		{
+			name:        "microsoft edge (chromium-based) listed without a vendor fix",
+			args:        "./testdata/fixtures-edge-fallback-missing-fixedbuild",
+			maxSkipped:  20,
+			wantMissing: []string{"CVE-2026-999998" + edge},
+		},
+		{
+			name:        "microsoft edge (chromium-based) listed under several ids, none with a vendor fix",
+			args:        "./testdata/fixtures-edge-fallback-duplicate-ids-missing-fixedbuild",
+			maxSkipped:  20,
+			wantMissing: []string{"CVE-2026-999994" + edge},
+		},
+		{
+			name:        "hotpatch fixed builds from different servicing branches",
+			args:        "./testdata/fixtures-hotpatch-branch-mismatch",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2026-999998"},
+		},
+		{
+			name:        "hotpatch product listing more than two KBs without review",
+			args:        "./testdata/fixtures-hotpatch-unreviewed",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2026-999997"},
+		},
+		{
+			name:        "overrideExcludeVendorFix excluding every Vendor Fix of a product",
+			args:        "./testdata/fixtures-hotpatch-all-excluded",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2026-66804"},
+			wantUnused:  true,
+		},
+		{
+			name:        "hotpatch product with a Vendor Fix without FixedBuild",
+			args:        "./testdata/fixtures-hotpatch-missing-fixedbuild",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2026-999996"},
+		},
+		{
+			name:        "hotpatch product with a Vendor Fix without KB ID",
+			args:        "./testdata/fixtures-hotpatch-missing-kb",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2026-999995"},
+		},
+		{
+			name:        "hotpatch as the only fix, without an overrideAddVendorFix",
+			args:        "./testdata/fixtures-hotpatch-only-fix",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2023-999999"},
+		},
+		{
+			name:        "overrideAddVendorFix for a product CVRF does not list",
+			args:        "./testdata/fixtures-vendorfix-addition-unlisted",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2023-24898"},
+			wantUnused:  true,
+		},
+		{
+			name:        "Vendor Fix for an entry that requires no customer action",
+			args:        "./testdata/fixtures-no-customer-action-vendor-fix",
+			maxSkipped:  20,
+			wantSkipped: []string{"CVE-2026-999996"},
+		},
+		{
+			name:       "an override that no longer takes effect, after Microsoft corrected the FixedBuild",
+			args:       "./testdata/fixtures-override-unused",
+			maxSkipped: 20,
+			wantUnused: true,
+		},
+		{
+			name:       "an overrideAddVendorFix that no longer takes effect, after Microsoft listed the same fix",
+			args:       "./testdata/fixtures-override-unused-addvendorfix",
+			maxSkipped: 20,
+			wantUnused: true,
+		},
+		{
+			name:       "more raw files that cannot be converted than allowed",
+			args:       "./testdata/fixtures-hotpatch-branch-mismatch",
+			maxSkipped: 0,
+			hasError:   true,
+		},
+		{
+			name:       "more products without a FixedBuild than allowed",
+			args:       "./testdata/fixtures-edge-missing-fixedbuild",
+			maxSkipped: 0,
+			hasError:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := filepath.Join(t.TempDir(), "skipped.json")
+			if err := os.WriteFile(reportPath, []byte("the report of the extraction before"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := cvrf.Extract(tt.args, cvrf.WithDir(dir), cvrf.WithSkippedFile(reportPath), cvrf.WithMaxSkipped(tt.maxSkipped))
+			switch {
+			case err != nil && !tt.hasError:
+				t.Fatal("unexpected error:", err)
+			case err == nil && tt.hasError:
+				t.Fatal("expected error has not occurred")
+			case err != nil && tt.hasError:
+				if _, err := os.Stat(reportPath); err == nil {
+					t.Error("a failed extraction left a report")
+				}
+				return
+			}
+
+			report := readReport(t, reportPath)
+			skipped := make([]string, 0, len(report.Skipped))
+			for _, s := range report.Skipped {
+				skipped = append(skipped, s.ID)
+				if s.Path == "" || filepath.IsAbs(s.Path) || s.Error == "" {
+					t.Errorf("skipped file without a relative path or an error: %+v", s)
+				}
+				if matches, _ := filepath.Glob(filepath.Join(dir, "data", "*", "*", s.ID+".json")); len(matches) > 0 {
+					t.Errorf("skipped %s was written: %q", s.ID, matches)
+				}
+			}
+			if diff := cmp.Diff(append([]string{}, tt.wantSkipped...), skipped); diff != "" {
+				t.Errorf("skipped (-expected +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(append([]string{}, tt.wantMissing...), report.MissingFixedBuilds); diff != "" {
+				t.Errorf("missing fixed builds (-expected +got):\n%s", diff)
+			}
+			if got := len(report.UnusedOverrides) > 0; got != tt.wantUnused {
+				t.Errorf("unused overrides reported: %t, expected: %t (%q)", got, tt.wantUnused, report.UnusedOverrides)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "datasource.json")); err != nil {
+				t.Error("the extraction did not get to its end:", err)
+			}
+			if tt.golden != "" {
+				if err := utiltest.Diff(tt.golden, dir); err != nil {
+					t.Error("unexpected error:", err)
+				}
+			}
+		})
+	}
+}
+
+// A raw file that cannot be converted costs its own entry and nothing else:
+// every other entry comes out as a strict extraction of the intact tree gives
+// it, and so do the KB records when the broken file still gives its own.
+func TestExtractTolerantLeavesOutOnlyTheBrokenFile(t *testing.T) {
+	tests := []struct {
+		name string
+		id   string
+		// breakFile turns the raw file into one the extractor refuses
+		breakFile   func(t *testing.T, b []byte) []byte
+		wantKBsKept bool
+		// lostKBs are the golden KB files only the broken file feeds
+		lostKBs []string
+	}{
+		{
+			name: "a file that is not a CVRF entry: its KB records are lost",
+			id:   "CVE-2026-134095",
+			breakFile: func(_ *testing.T, _ []byte) []byte {
+				return []byte("{")
+			},
+			lostKBs: []string{"5129xxx/5129300.json"},
+		},
+		{
+			name: "an entry with a FixedBuild the extractor refuses: its KB records are kept",
+			id:   "CVE-2026-134095",
+			breakFile: func(t *testing.T, b []byte) []byte {
+				var raw fetchcvrf.CVRF
+				if err := json.Unmarshal(b, &raw); err != nil {
+					t.Fatal(err)
+				}
+				remediations := raw.Vulnerability[0].Remediations.Remediation
+				for i, r := range remediations {
+					if r.Type == "Vendor Fix" {
+						// the shape the 2026-Dec document gave a Teams product
+						remediations[i].FixedBuild = "1416/1.0.0.2026202302"
+					}
+				}
+				broken, err := json.Marshal(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return broken
+			},
+			wantKBsKept: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rawPath := "2026-Dec/2026/" + tt.id + ".json"
+			// the name of the raw directory is part of what the extraction writes
+			raw := filepath.Join(t.TempDir(), "fixtures")
+			if err := os.CopyFS(raw, os.DirFS("./testdata/fixtures")); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(filepath.Join(raw, filepath.FromSlash(rawPath)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(raw, filepath.FromSlash(rawPath)), tt.breakFile(t, b), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := cvrf.Extract(raw, cvrf.WithDir(t.TempDir())); err == nil {
+				t.Fatal("a strict extraction of a tree with a broken file succeeded")
+			}
+
+			dir := t.TempDir()
+			reportPath := filepath.Join(t.TempDir(), "skipped.json")
+			// a raw tree given with a trailing separator is the same tree
+			if err := cvrf.Extract(raw+string(filepath.Separator), cvrf.WithDir(dir), cvrf.WithSkippedFile(reportPath)); err != nil {
+				t.Fatal("unexpected error:", err)
+			}
+
+			report := readReport(t, reportPath)
+			if len(report.Skipped) != 1 || report.Skipped[0].ID != tt.id || report.Skipped[0].Path != rawPath || report.Skipped[0].KBsKept != tt.wantKBsKept {
+				t.Fatalf("skipped: %+v, expected only %s at %s with KBs kept: %t", report.Skipped, tt.id, rawPath, tt.wantKBsKept)
+			}
+			if strings.Contains(report.Skipped[0].Error, filepath.Dir(raw)) {
+				t.Errorf("the reported error names the place of the raw tree: %s", report.Skipped[0].Error)
+			}
+
+			want := t.TempDir()
+			if err := os.CopyFS(want, os.DirFS("./testdata/golden")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(want, "data", "CVE", "2026", tt.id+".json")); err != nil {
+				t.Fatal(err)
+			}
+			if err := utiltest.Diff(filepath.Join(want, "data"), filepath.Join(dir, "data")); err != nil {
+				t.Error("data:", err)
+			}
+			if tt.wantKBsKept {
+				if err := utiltest.Diff(filepath.Join(want, "microsoftkb"), filepath.Join(dir, "microsoftkb")); err != nil {
+					t.Error("microsoftkb:", err)
+				}
+			}
+			for _, kb := range tt.lostKBs {
+				if _, err := os.Stat(filepath.Join(dir, "microsoftkb", filepath.FromSlash(kb))); err == nil {
+					t.Errorf("%s was written although the only file that feeds it was not read", kb)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractTolerantReportOutsideTheOutput(t *testing.T) {
+	dir := t.TempDir()
+	if err := cvrf.Extract("./testdata/fixtures", cvrf.WithDir(dir), cvrf.WithSkippedFile(filepath.Join(dir, "skipped.json"))); err == nil {
+		t.Error("a report inside the output directory was accepted")
+	}
+
+	raw := filepath.Join(t.TempDir(), "fixtures")
+	if err := os.CopyFS(raw, os.DirFS("./testdata/fixtures")); err != nil {
+		t.Fatal(err)
+	}
+	inRaw := filepath.Join(raw, "skipped.json")
+	if err := os.WriteFile(inRaw, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cvrf.Extract(raw, cvrf.WithDir(t.TempDir()), cvrf.WithSkippedFile(inRaw)); err == nil {
+		t.Error("a report inside the raw tree was accepted")
+	}
+	if _, err := os.Stat(inRaw); err != nil {
+		t.Error("a file of the raw tree was removed:", err)
+	}
+}
+
+func readReport(t *testing.T, path string) cvrf.Report {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report cvrf.Report
+	if err := json.Unmarshal(b, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
 }
 
 // CVRF can list both names for SQL Server 2022 GDR while attaching the Vendor
