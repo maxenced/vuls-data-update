@@ -71,9 +71,11 @@ func (c cacheKeyOption) apply(opts *options) {
 // WithCacheKey adds a nocache=<key> query parameter to the request. The CDN in
 // front of the tracker keeps one object per query string, for an hour: a key
 // it has not seen makes it ask the tracker for the JSON as it is now, and the
-// same key again is answered from that object. Each new key costs the tracker
-// a full rendering of the JSON, so a caller derives the key from the time,
-// rounded, and never from a counter or a random value.
+// same key again is answered from that object. The tracker stores the JSON
+// when it rebuilds its database and does not compute it per request, but each
+// new key makes it send the whole of it again, about 100 MB: a caller derives
+// the key from the time, rounded, or from the date of the tracker's last
+// rebuild, and never from a counter or a random value.
 func WithCacheKey(key string) Option {
 	return cacheKeyOption(key)
 }
