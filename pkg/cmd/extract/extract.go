@@ -1673,8 +1673,13 @@ func newCmdMicrosoftBulletin() *cobra.Command {
 }
 
 func newCmdMicrosoftCVRF() *cobra.Command {
-	options := &base{
-		dir: filepath.Join(util.CacheDir(), "extract", "microsoft", "cvrf"),
+	options := &struct {
+		base
+		skippedFile string
+		maxSkipped  int
+	}{
+		dir:        filepath.Join(util.CacheDir(), "extract", "microsoft", "cvrf"),
+		maxSkipped: 20,
 	}
 
 	cmd := &cobra.Command{
@@ -1684,8 +1689,14 @@ func newCmdMicrosoftCVRF() *cobra.Command {
 			$ vuls-data-update extract microsoft-cvrf vuls-data-raw-microsoft-cvrf
 		`),
 		Args: cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
-			if err := microsoftCVRF.Extract(args[0], microsoftCVRF.WithDir(options.dir)); err != nil {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("max-skipped") && options.skippedFile == "" {
+				return errors.New("--max-skipped requires --skipped-file")
+			}
+			if options.maxSkipped < 0 {
+				return errors.Errorf("unexpected --max-skipped. expected: >= 0, actual: %d", options.maxSkipped)
+			}
+			if err := microsoftCVRF.Extract(args[0], microsoftCVRF.WithDir(options.dir), microsoftCVRF.WithSkippedFile(options.skippedFile), microsoftCVRF.WithMaxSkipped(options.maxSkipped)); err != nil {
 				return errors.Wrap(err, "failed to extract microsoft cvrf")
 			}
 			return nil
@@ -1693,6 +1704,8 @@ func newCmdMicrosoftCVRF() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&options.dir, "dir", "d", options.dir, "output extract results to specified directory")
+	cmd.Flags().StringVarP(&options.skippedFile, "skipped-file", "", options.skippedFile, "do not fail on a raw file that cannot be converted or on a missing FixedBuild: leave the file out, write the entry without the detection of that product, and list both in this file (outside the output directory); the result of an earlier extract has to be kept for the IDs it lists")
+	cmd.Flags().IntVarP(&options.maxSkipped, "max-skipped", "", options.maxSkipped, "with --skipped-file, fail when more than this many raw files are left out or products lack a FixedBuild, together")
 
 	return cmd
 }
